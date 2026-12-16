@@ -1,2 +1,2 @@
 # gestione-vr-infinity
-Software di gestione di visori vr a distanza
+Dashboard di gestione di visori VR Meta Quest 2 / 3 a distanza usando ADB
