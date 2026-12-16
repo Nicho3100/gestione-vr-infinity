@@ -1,0 +1,61 @@
+# Dashboard Arena VR con rilevamento automatico
+
+Estrai nella stessa cartella `server-vr.py` e `dashboard-vr.html`. Serve Python 3.10 o successivo. Il server usa la libreria standard di Python e ascolta sul PC su cui lo avvii.
+
+## Prova senza visori
+
+Dal terminale, nella cartella estratta, esegui:
+
+```powershell
+python server-vr.py --demo --port 8001
+```
+
+Apri [la dashboard demo](http://127.0.0.1:8001/dashboard-vr.html). Il server alterna automaticamente due, uno e tre visori simulati. Durante la fase con due visori, prova ad avviare un turno su **DEMO-01**. Quando il server lo scollega, il contatore scende, ma la sua scheda resta visibile con il timer e il pulsante **Termina turno**. Quando lo stesso visore ricompare, riprende la scheda associata al turno.
+
+## Usa i Quest in laboratorio
+
+1. Installa Android SDK Platform-Tools. Sui Quest 2 e 3 abilita la modalità sviluppatore con il referente del laboratorio, collegali via USB dati e autorizza il debug dentro ogni visore. Se hai già configurato ADB via Wi-Fi, puoi usare quella connessione.
+2. Esegui `adb devices -l`. I visori devono comparire con stato `device`. Se uno è `unauthorized`, accetta il messaggio sul visore e riprova.
+3. Ferma eventuali server aperti sulla porta 8000 con **Ctrl+C**. Dalla nuova cartella esegui:
+
+   ```powershell
+   python server-vr.py
+   ```
+
+4. Apri [la dashboard reale](http://127.0.0.1:8000/dashboard-vr.html). Ogni Quest riconosciuto compare in automatico. Puoi collegare o scollegare altri visori mentre la pagina è aperta. Su Windows, se `python` non è disponibile, usa `py -3`. Se `adb.exe` non è nel PATH, puoi avviare il server con `python server-vr.py --adb "C:\Android\platform-tools\adb.exe"`.
+
+## Come vengono contati i visori
+
+- Il server consulta periodicamente ADB e include i Quest 2 e 3 riconosciuti e autorizzati. Un dispositivo ADB in attesa di autorizzazione è segnalato a parte.
+- Una scheda senza turno in corso sparisce quando il visore si scollega. Una scheda con turno aperto resta visibile fino alla chiusura del turno. Il contatore **Collegati** comprende solo i Quest attualmente rilevati.
+- La scheda è associata al seriale hardware quando il visore lo espone. In quel caso, il server può riconoscere lo stesso visore se compare sia via USB sia via Wi-Fi. Se ADB non restituisce il seriale hardware, usa l'identificativo della connessione.
+- I turni e gli stati operativi sono salvati nel browser. Questa versione usa il seriale al posto delle vecchie etichette da VR-01 a VR-04. Parti con un archivio locale distinto da quello della vecchia dashboard. La modalità demo ha un archivio dedicato.
+- ADB legge connessione e batteria del visore. L'operatore gestisce i turni, la restituzione, la pulizia e i guasti.
+
+Riferimenti: [configurazione dei dispositivi Meta](https://developers.meta.com/vr/documentation/native/android/mobile-device-setup/) e [guida ADB di Meta](https://developers.meta.com/vr/documentation/native/android/ts-adb/).
+
+## Passaggio automatico da USB a Wi-Fi
+
+1. Collega il PC e il Quest alla rete privata autorizzata del laboratorio. Apri il terminale nella cartella estratta e avvia:
+
+   ```powershell
+   python server-vr.py --wifi-auto
+   ```
+
+2. Apri [la dashboard](http://127.0.0.1:8000/dashboard-vr.html), collega il Quest con un cavo USB dati e accetta la richiesta di debug dentro il visore. La prima autorizzazione si conferma sempre sul Quest.
+3. Il server legge l'indirizzo IPv4 Wi-Fi dal Quest, avvia ADB su TCP e apre la connessione. Lascia il cavo inserito finché vedi **Wi-Fi attivo · puoi staccare il cavo** oppure **Collegato via Wi-Fi**. Questi messaggi indicano che ADB ha rilevato una connessione Wi-Fi autorizzata per quella scheda.
+4. Stacca il cavo. Dovresti continuare a vedere la stessa scheda, con lo stato **Collegato via Wi-Fi**.
+
+Se leggi **USB collegato · collega il Quest al Wi-Fi del laboratorio**, controlla che il Quest sia nella rete locale e abbia un indirizzo IPv4 privato. Se leggi **Wi-Fi non riuscito**, lascia il cavo inserito: il server riprova dopo circa 30 secondi. Controlla che PC e Quest possano comunicare sulla rete di test. Anche con il server attivo, l'autorizzazione sul Quest resta necessaria.
+
+Se il Quest sparisce dopo un riavvio o dopo un cambio di rete, ricollega il cavo dati e attendi di nuovo la conferma Wi-Fi. Questa versione prepara il collegamento a partire da un Quest collegato e autorizzato via USB. Il rilevamento dei visori già collegati a un server ADB continua a funzionare anche avviando Python senza `--wifi-auto`.
+
+## Riconnessione dopo il riavvio del PC
+
+Quando avvii il server con `--wifi-auto`, il programma salva in `visori-wifi.json` l'indirizzo IPv4 locale e la porta di ciascun Quest che vede già collegato via Wi-Fi e di cui può leggere il seriale hardware. Il file viene creato accanto a `server-vr.py`. La dashboard mostra **indirizzo salvato** quando il collegamento è registrato. Se il Quest è già collegato via ADB Wi-Fi dal pacchetto precedente, basta aprire la nuova versione sullo stesso PC mentre il collegamento è ancora attivo.
+
+Dopo il riavvio del PC, apri la stessa cartella, esegui `python server-vr.py --wifi-auto` e apri la dashboard. Il server prova gli indirizzi salvati appena parte e poi circa ogni 30 secondi, finché i Quest non compaiono. Controlla il seriale per evitare di associare una scheda a un dispositivo diverso che ha ricevuto lo stesso indirizzo IP. Puoi usare la dashboard anche mentre attende la riconnessione.
+
+Per una riconnessione senza cavo, il Quest deve essere raggiungibile sulla stessa rete, mantenere attivo ADB via Wi-Fi e avere lo stesso indirizzo. Se il Quest si riavvia e ADB via Wi-Fi si disattiva, oppure l'indirizzo cambia, ricollega il Quest via USB una volta e aspetta che compaia la conferma Wi-Fi. Se il laboratorio usa indirizzi assegnati automaticamente, il referente di rete può riservare un indirizzo al Quest per ridurre i cambi di IP.
+
+Conserva `visori-wifi.json` nella cartella quando aggiorni la dashboard. L'indicazione **indirizzo salvato** si riferisce al file sul PC, mentre i turni continuano a essere conservati nel browser. Avvia il server dopo ogni accensione del PC. I tentativi partono all'avvio del server.

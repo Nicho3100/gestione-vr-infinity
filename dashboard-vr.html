@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arena VR | Visori e turni</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101520; color: #eef3fb; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { width: min(1110px, calc(100% - 32px)); margin: 52px auto; }
+  header { border-bottom: 1px solid #354154; padding-bottom: 24px; }
+  .brand { color: #b6c5dc; font-weight: 650; }
+  h1 { font-size: clamp(2rem, 5vw, 3.4rem); margin: 6px 0 0; letter-spacing: -.05em; }
+  h2 { margin: 0 0 18px; font-size: 1.25rem; }
+  p { color: #b6c5dc; line-height: 1.5; }
+  .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(124px, 1fr)); gap: 12px; margin: 24px 0; }
+  .summary div, article { background: #1a2231; border: 1px solid #354154; border-radius: 14px; padding: 18px; }
+  .summary strong { display: block; font-size: 1.65rem; }
+  .summary span, small { color: #b6c5dc; }
+  #devices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 14px; }
+  .card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+  .card-header > div { min-width: 0; overflow-wrap: anywhere; }
+  h3 { margin: 0; font-size: 1.08rem; }
+  small { display: block; margin-top: 4px; }
+  .badge { display: inline-block; border-radius: 6px; padding: 4px 7px; font-size: .75rem; font-weight: 700; white-space: nowrap; background: #344156; }
+  .ready { background: #174539; color: #b3f6da; }
+  .playing { background: #233e77; color: #d6e5ff; }
+  .cleaning { background: #513916; color: #ffe0a6; }
+  .fault { background: #592a3e; color: #ffcbdb; }
+  .telemetry { display: block; min-height: 1.5em; margin-top: 12px; }
+  .telemetry.online { color: #b3f6da; }
+  .telemetry.warning { color: #ffe0a6; }
+  .battery { margin: 20px 0 4px; color: inherit; }
+  progress { width: 100%; height: 9px; accent-color: #9dcaff; }
+  .session { min-height: 50px; margin-top: 14px; color: #b6c5dc; overflow-wrap: anywhere; }
+  .timer { color: #eef3fb; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .expired { color: #ffe0a6; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  button, input, select { font: inherit; border-radius: 7px; }
+  button { padding: 8px 10px; cursor: pointer; border: 1px solid #56667c; background: #253044; color: #eef3fb; font-size: .86rem; }
+  button.primary { background: #b1d6ff; color: #10233d; border-color: #b1d6ff; font-weight: 700; }
+  button:hover { filter: brightness(1.13); }
+  :focus-visible { outline: 2px solid #b1d6ff; outline-offset: 3px; }
+  dialog { width: min(420px, calc(100% - 32px)); border: 1px solid #56667c; border-radius: 14px; background: #1a2231; color: inherit; padding: 22px; }
+  dialog::backdrop { background: #090e19c9; }
+  label { display: block; margin: 12px 0; }
+  input, select { display: block; padding: 8px; width: 100%; margin-top: 5px; background: #101520; color: inherit; border: 1px solid #56667c; }
+  #feedback { min-height: 1.5em; margin: 15px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">Infinity Digital Lab · Arena VR</div>
+    <h1>Visori e turni</h1>
+    <p id="connection-summary">Verifica del collegamento al servizio locale…</p>
+  </header>
+  <section id="summary" class="summary" aria-label="Riepilogo delle postazioni"></section>
+  <h2>Postazioni Meta Quest</h2>
+  <p id="empty">Ricerca dei visori in corso…</p>
+  <section id="devices" aria-label="Visori"></section>
+  <p id="feedback" role="status"></p>
+</main>
+
+<dialog id="editor" aria-labelledby="editor-title">
+  <form id="form">
+    <h2 id="editor-title"></h2>
+    <div id="fields"></div>
+    <div class="actions">
+      <button type="submit" class="primary" id="confirm">Conferma</button>
+      <button type="button" id="cancel">Annulla</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+  const storageKey = 'infinity-arena-vr-dinamica-v1';
+  const labels = {
+    ready: 'Pronto', playing: 'In uso', cleaning: 'Da pulire',
+    charging: 'In ricarica', fault: 'Fuori servizio'
+  };
+  const summary = document.querySelector('#summary');
+  const devicesView = document.querySelector('#devices');
+  const feedback = document.querySelector('#feedback');
+  const connectionSummary = document.querySelector('#connection-summary');
+  const empty = document.querySelector('#empty');
+  const deviceCards = new Map();
+  let connected = new Map();
+  let lastReadings = new Map();
+  let serviceOnline = false;
+  let simulated = false;
+  const editor = document.querySelector('#editor');
+  const form = document.querySelector('#form');
+  const fields = document.querySelector('#fields');
+  const timeFormat = new Intl.DateTimeFormat('it-IT', {hour:'2-digit', minute:'2-digit'});
+  let activeDevice;
+  let activeAction;
+  let storageAvailable = true;
+  let savedDevices = loadDevices(false);
+  let devices = [];
+  let serverState = 'in_attesa';
+
+  function loadDevices(demoMode) {
+    try {
+      const key = storageKey + (demoMode ? '-demo' : '-reale');
+      const saved = JSON.parse(localStorage.getItem(key));
+      return new Map((Array.isArray(saved) ? saved : []).map(device => [device.id, device]));
+    } catch {
+      storageAvailable = false;
+    }
+    return new Map();
+  }
+
+  function saveChange(message) {
+    try {
+      const key = storageKey + (simulated ? '-demo' : '-reale');
+      localStorage.setItem(key, JSON.stringify([...savedDevices.values()]));
+      storageAvailable = true;
+    } catch {
+      storageAvailable = false;
+    }
+    syncDevices(true);
+    showFeedback(message);
+  }
+
+  function showFeedback(message) {
+    feedback.textContent = storageAvailable
+      ? message
+      : message + ' Il browser conserva le modifiche solo fino alla chiusura o al ricaricamento della pagina.';
+  }
+
+  function syncDevices(forceRender = false) {
+    for (const [id, info] of connected) {
+      if (!savedDevices.has(id)) {
+        savedDevices.set(id, { id, model: info.modello, state: 'ready' });
+      }
+    }
+    const ids = new Set(connected.keys());
+    for (const device of savedDevices.values()) {
+      if (device.turn) ids.add(device.id);
+    }
+    const next = [...ids].map(id => savedDevices.get(id));
+    const changed = next.length !== devices.length || next.some((device, index) => device !== devices[index]);
+    devices = next;
+    if (changed || forceRender) render();
+    updateTelemetry();
+    updateSummary();
+  }
+
+  function updateSummary() {
+    const counts = [
+      ['Collegati', connected.size],
+      ...Object.entries(labels).map(([state, label]) => [
+        label, devices.filter(device => device.state === state).length
+      ])
+    ];
+    summary.innerHTML = counts.map(([label, count]) =>
+      '<div><strong>' + count + '</strong><span>' + label + '</span></div>'
+    ).join('');
+    empty.hidden = devices.length > 0;
+    empty.textContent = serverState === 'in_attesa' && serviceOnline
+      ? 'Ricerca dei visori in corso…'
+      : 'Nessun Quest collegato. Collega un Quest 2 o 3 e verifica che compaia con stato device in adb devices.';
+  }
+
+  function render() {
+    devicesView.replaceChildren();
+    deviceCards.clear();
+    for (const device of devices) {
+      const card = document.createElement('article');
+      card.setAttribute('aria-label', device.id + ' ' + device.model);
+      card.innerHTML = `
+        <div class="card-header">
+          <div><h3></h3><small class="device-id"></small></div>
+          <span class="badge ${device.state}">${labels[device.state]}</span>
+        </div>
+        <small class="telemetry"></small>
+        <p class="battery">Batteria · <strong class="battery-value"></strong></p>
+        <progress max="100" aria-label="Batteria"></progress>
+        <small class="battery-source"></small>
+        <div class="session"></div>
+        <div class="actions"></div>`;
+
+      card.querySelector('h3').textContent = 'Meta ' + device.model;
+      card.querySelector('.device-id').textContent = device.id;
+      const session = card.querySelector('.session');
+      if (device.turn) {
+        const timer = document.createElement('div');
+        timer.className = 'timer';
+        timer.dataset.endsAt = device.turn.endsAt;
+        session.append(timer, document.createTextNode(device.turn.group));
+      } else if (device.note) {
+        session.textContent = device.note;
+      }
+
+      const actions = card.querySelector('.actions');
+      const [action, label] = {
+        ready: ['start', 'Avvia turno'],
+        playing: ['finish', 'Termina turno'],
+        cleaning: ['clean', 'Registra pulizia'],
+        charging: ['ready', 'Segna pronto'],
+        fault: ['repair', 'Segna riparato']
+      }[device.state];
+      addButton(actions, device, action, label, true);
+      addButton(actions, device, 'battery', 'Batteria manuale');
+      if (device.state !== 'fault' && device.state !== 'playing') {
+        addButton(actions, device, 'fault', 'Guasto');
+      }
+      deviceCards.set(device.id, card);
+      devicesView.append(card);
+    }
+    updateTimers();
+  }
+
+  const connectionLabels = {
+    wifi_pronto: 'Wi-Fi attivo · puoi staccare il cavo',
+    wifi: 'Collegato via Wi-Fi',
+    usb: 'Collegato via USB',
+    wifi_senza_ip: 'USB collegato · collega il Quest al Wi-Fi del laboratorio',
+    wifi_errore: 'USB collegato · Wi-Fi non riuscito, nuovo tentativo tra poco',
+    wifi_verifica: 'Verifica Wi-Fi in corso · lascia il cavo collegato'
+  };
+
+  function updateTelemetry() {
+    for (const device of devices) {
+      const card = deviceCards.get(device.id);
+      const current = connected.get(device.id);
+      const reading = lastReadings.get(device.id);
+      const connection = card.querySelector('.telemetry');
+      const value = card.querySelector('.battery-value');
+      const progress = card.querySelector('progress');
+      const source = card.querySelector('.battery-source');
+      const automaticAt = Date.parse(reading?.rilevata);
+      const live = Boolean(current?.rilevata) && Date.now() - automaticAt <= 45000;
+      const automatic = Number.isFinite(automaticAt) && (live || automaticAt >= (device.batteryAt ?? 0));
+
+      connection.textContent = current
+        ? (connectionLabels[current.connessione] ?? (live ? 'ADB collegato' : 'ADB collegato · lettura batteria in attesa'))
+        : (serviceOnline && serverState === 'ok' ? 'Visore non raggiungibile' : 'Collegamento ADB non verificato');
+      if (current?.wifi_memorizzato) connection.textContent += ' · indirizzo salvato';
+      connection.className = 'telemetry ' + (current ? 'online' : 'warning');
+
+      const battery = automatic ? reading.batteria : (device.battery ?? null);
+      value.textContent = battery === null ? '—' : battery + '%';
+      progress.hidden = battery === null;
+      if (battery !== null) progress.value = battery;
+
+      if (automatic) {
+        const origin = simulated ? 'Simulata' : (live ? 'ADB' : 'Ultima lettura ADB');
+        source.textContent = origin + ' · ' + timeFormat.format(automaticAt);
+      } else {
+        source.textContent = device.batteryAt
+          ? 'Manuale · ' + timeFormat.format(device.batteryAt)
+          : 'Batteria da rilevare';
+      }
+    }
+  }
+
+  function applySnapshot(snapshot) {
+    const demoMode = snapshot.demo === true;
+    if (simulated !== demoMode) {
+      simulated = demoMode;
+      savedDevices = loadDevices(simulated);
+      lastReadings = new Map();
+      if (editor.open) editor.close();
+    }
+
+    serviceOnline = true;
+    serverState = snapshot.stato;
+    connected = new Map(snapshot.visori.map(device => [device.id, device]));
+    for (const [id, device] of connected) {
+      if (Number.isInteger(device.batteria)) lastReadings.set(id, device);
+    }
+    const mode = simulated
+      ? 'Demo · i visori simulati cambiano ogni 15 secondi'
+      : (snapshot.wifi_auto ? 'ADB · Passaggio automatico da USB a Wi-Fi' : 'ADB · Rilevamento automatico');
+    const problem = {
+      adb_assente: 'ADB non trovato sul PC',
+      adb_errore: 'Il server non riesce a interrogare ADB'
+    }[serverState];
+    const unauthorized = snapshot.da_autorizzare
+      ? ' · Dispositivi ADB da autorizzare: ' + snapshot.da_autorizzare
+      : '';
+    const reconnecting = snapshot.wifi_da_ricollegare
+      ? ' · Quest memorizzati da ricollegare: ' + snapshot.wifi_da_ricollegare
+      : '';
+    const registryError = snapshot.errore_registro_wifi
+      ? ' · Controlla il file visori-wifi.json e i permessi della cartella'
+      : '';
+    connectionSummary.textContent = (problem ?? mode) + unauthorized + reconnecting + registryError;
+    syncDevices();
+  }
+
+  async function refreshTelemetry() {
+    if (location.protocol === 'file:') {
+      connectionSummary.textContent = 'Avvia server-vr.py e apri la dashboard dall’indirizzo indicato.';
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    try {
+      const response = await fetch('/visori.json', { cache: 'no-store', signal: controller.signal });
+      if (!response.ok) throw new Error('Servizio locale non disponibile');
+      const snapshot = await response.json();
+      if (!Array.isArray(snapshot.visori)) throw new Error('Risposta del servizio non valida');
+      applySnapshot(snapshot);
+    } catch {
+      serviceOnline = false;
+      connected = new Map();
+      connectionSummary.textContent = 'Servizio locale non disponibile · Controlla server-vr.py';
+      syncDevices();
+    } finally {
+      clearTimeout(timeout);
+    }
+    setTimeout(refreshTelemetry, 2000);
+  }
+
+  function addButton(container, device, action, label, primary = false) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    if (primary) button.className = 'primary';
+    button.addEventListener('click', () => openEditor(device, action, label));
+    container.append(button);
+  }
+
+  function updateTimers() {
+    for (const timer of devicesView.querySelectorAll('[data-ends-at]')) {
+      const remaining = Math.ceil((Number(timer.dataset.endsAt) - Date.now()) / 1000);
+      if (remaining <= 0) {
+        timer.textContent = 'Tempo scaduto';
+        timer.classList.add('expired');
+      } else {
+        const minutes = Math.floor(remaining / 60);
+        const seconds = String(remaining % 60).padStart(2, '0');
+        timer.textContent = minutes + ':' + seconds;
+      }
+    }
+  }
+
+  function openEditor(device, action, label) {
+    activeDevice = device;
+    activeAction = action;
+    document.querySelector('#editor-title').textContent = label + ' · ' + device.id;
+    document.querySelector('#confirm').textContent = label;
+    fields.innerHTML = {
+      start: `<label>Durata <select name="minutes">
+                <option value="1">1 minuto (prova)</option>
+                <option value="10">10 minuti</option>
+                <option value="15" selected>15 minuti</option>
+                <option value="20">20 minuti</option>
+              </select></label>
+              <label>Gruppo o gioco (facoltativo) <input name="group" maxlength="60"></label>`,
+      finish: '<p>Conferma che il visore è stato restituito. Passerà a Da pulire.</p>',
+      clean: `<label>Dopo pulizia e controllo dei controller
+                <select name="next"><option value="ready">Pronto</option>
+                <option value="charging">In ricarica</option></select></label>`,
+      ready: '<p>Conferma che il visore è disponibile per un nuovo turno.</p>',
+      repair: '<p>Il visore passerà a Da pulire per il controllo prima del prossimo turno.</p>',
+      battery: `<label>Batteria visore (%) <input name="battery" type="number" min="0" max="100" step="1" value="${device.battery ?? ''}" required></label>`,
+      fault: '<label>Descrizione <input name="note" maxlength="120" required></label>'
+    }[action];
+    editor.showModal();
+  }
+
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const values = new FormData(form);
+    const device = activeDevice;
+
+    if (activeAction === 'start' && !connected.has(device.id)) {
+      editor.close();
+      showFeedback('Il visore si è scollegato. Ricollegalo per avviare un turno.');
+      return;
+    }
+
+    switch (activeAction) {
+      case 'start':
+        device.state = 'playing';
+        device.turn = {
+          group: values.get('group').trim() || 'Turno in corso',
+          endsAt: Date.now() + Number(values.get('minutes')) * 60000
+        };
+        break;
+      case 'finish':
+      case 'repair':
+        device.state = 'cleaning';
+        delete device.turn;
+        delete device.note;
+        break;
+      case 'clean':
+        device.state = values.get('next');
+        break;
+      case 'ready':
+        device.state = 'ready';
+        break;
+      case 'battery':
+        device.battery = Number(values.get('battery'));
+        device.batteryAt = Date.now();
+        break;
+      case 'fault':
+        device.state = 'fault';
+        device.note = values.get('note').trim();
+        break;
+    }
+
+    editor.close();
+    saveChange(device.id + ' · ' + labels[device.state] + '.');
+    deviceCards.get(device.id)?.querySelector('button')?.focus();
+  });
+
+  document.querySelector('#cancel').addEventListener('click', () => editor.close());
+  syncDevices(true);
+  showFeedback('');
+  setInterval(updateTimers, 1000);
+  refreshTelemetry();
+</script>
+</body>
+</html>
