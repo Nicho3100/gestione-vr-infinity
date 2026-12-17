@@ -2,21 +2,34 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
+from getpass import GetPassWarning, getpass
+from hashlib import pbkdf2_hmac
+from hmac import compare_digest
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address, ip_network
 import json
 from pathlib import Path
 import re
+from secrets import token_bytes, token_urlsafe
 import subprocess
 from tempfile import NamedTemporaryFile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+import warnings
 
 ROOT = Path(__file__).resolve().parent
 PORT = 8000
+SESSION_SECONDS = 8 * 60 * 60
+MAX_LOGIN_BYTES = 192 * 1024
+ACCESS_FILE = ROOT / "accesso-dashboard.json"
+PASSWORD_ROUNDS = 600_000
+PASSWORD_SALT_BYTES = 16
+PASSWORD_HASH_BYTES = 32
 WIFI_FILE = ROOT / "visori-wifi.json"
 POLL_SECONDS = 5
 DEMO_PHASE_SECONDS = 15
@@ -94,12 +107,12 @@ def load_wifi(path):
     return saved
 
 
-def save_wifi(path, addresses):
+def write_json(path, data):
     temp_path = None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
             temp_path = Path(file.name)
-            json.dump(addresses, file, indent=2, sort_keys=True)
+            json.dump(data, file, indent=2, sort_keys=True)
             file.write("\n")
         temp_path.replace(path)
     finally:
@@ -236,7 +249,7 @@ class Monitor:
         if updated == self.saved_wifi:
             return
         try:
-            save_wifi(self.wifi_file, updated)
+            write_json(self.wifi_file, updated)
         except OSError:
             self.wifi_write_error = True
         else:
@@ -302,43 +315,252 @@ def find_transport_id(details):
     return match[1] if match else ""
 
 
+@dataclass(frozen=True)
+class PasswordRecord:
+    salt: bytes
+    digest: bytes
+
+    def matches(self, password):
+        return compare_digest(derive_password(password, self.salt), self.digest)
+
+
+def derive_password(password, salt):
+    return pbkdf2_hmac("sha256", password, salt, PASSWORD_ROUNDS, dklen=PASSWORD_HASH_BYTES)
+
+
+def load_password(path):
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError as error:
+        raise ValueError(f"{path.name} non contiene un archivio di accesso valido.") from error
+
+    try:
+        if record["algoritmo"] != "pbkdf2-sha256" or record["iterazioni"] != PASSWORD_ROUNDS:
+            raise ValueError
+        salt = bytes.fromhex(record["sale"])
+        digest = bytes.fromhex(record["hash"])
+        if len(salt) != PASSWORD_SALT_BYTES or len(digest) != PASSWORD_HASH_BYTES:
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"{path.name} non contiene un archivio di accesso valido.") from error
+    return PasswordRecord(salt, digest)
+
+
+def create_password(path):
+    while True:
+        password = getpass("Scegli una password per la dashboard: ")
+        if not password.strip():
+            print("Inserisci una password non vuota.")
+            continue
+        if password == getpass("Conferma la password: "):
+            break
+        print("Le password non coincidono. Riprova.")
+
+    salt = token_bytes(PASSWORD_SALT_BYTES)
+    digest = derive_password(password.encode("utf-8"), salt)
+    write_json(path, {
+        "algoritmo": "pbkdf2-sha256",
+        "iterazioni": PASSWORD_ROUNDS,
+        "sale": salt.hex(),
+        "hash": digest.hex()
+    })
+    print(f"Accesso salvato in {path.name}.", flush=True)
+    return PasswordRecord(salt, digest)
+
+
+class Sessions:
+    def __init__(self):
+        self.expiries = {}
+        self.lock = Lock()
+
+    def create(self):
+        token = token_urlsafe(32)
+        now = monotonic()
+        with self.lock:
+            self.expiries = {key: expiry for key, expiry in self.expiries.items() if expiry > now}
+            self.expiries[token] = now + SESSION_SECONDS
+        return token
+
+    def valid(self, token):
+        if not token:
+            return False
+        with self.lock:
+            return self.expiries.get(token, 0) > monotonic()
+
+    def remove(self, token):
+        with self.lock:
+            self.expiries.pop(token, None)
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
-    def __init__(self, *args, html, monitor, **kwargs):
+    def __init__(self, *args, html, css, login_html, monitor, password_record, sessions, **kwargs):
         self.html = html
+        self.css = css
+        self.login_html = login_html
         self.monitor = monitor
+        self.password_record = password_record
+        self.sessions = sessions
         super().__init__(*args, **kwargs)
 
+    @property
+    def cookie_name(self):
+        return f"arena_vr_session_{self.server.server_port}"
+
+    def session_token(self):
+        try:
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
+        entry = cookies.get(self.cookie_name)
+        return entry.value if entry else None
+
+    def local_host(self):
+        host = self.headers.get("Host", "")
+        port = self.server.server_port
+        permitted = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            permitted.update({"127.0.0.1", "localhost"})
+        return host if host in permitted else None
+
     def do_GET(self):
-        path = urlsplit(self.path).path
-        if path in ("/", "/dashboard-vr.html"):
-            body = self.html
-            content_type = "text/html; charset=utf-8"
-        elif path == "/visori.json":
-            body = json.dumps(self.monitor.snapshot).encode("utf-8")
-            content_type = "application/json; charset=utf-8"
-        else:
-            self.send_error(404)
+        self.serve_resource(send_body=True)
+
+    def do_HEAD(self):
+        self.serve_resource(send_body=False)
+
+    def do_POST(self):
+        host = self.local_host()
+        if not host or self.headers.get("Origin") != f"http://{host}":
+            self.respond(403, b"Richiesta di accesso non valida.")
             return
-        self.send_response(200)
+
+        path = urlsplit(self.path).path
+        if path == "/accedi":
+            self.sign_in()
+        elif path == "/esci":
+            self.sessions.remove(self.session_token())
+            self.redirect("/accedi", cookie=self.session_cookie("", clear=True))
+        else:
+            self.respond(404)
+
+    def sign_in(self):
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            self.respond(415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if not 0 < length <= MAX_LOGIN_BYTES:
+            self.respond(400)
+            return
+        try:
+            self.connection.settimeout(10)
+            fields = parse_qs(self.rfile.read(length).decode("ascii"),
+                              errors="strict", max_num_fields=4)
+        except (OSError, ValueError):
+            self.respond(400)
+            return
+
+        passwords = fields.get("password", [])
+        if len(passwords) != 1 or not self.password_record.matches(passwords[0].encode("utf-8")):
+            error = b'<p class="login-error" role="alert">Password errata. Riprova.</p>'
+            html = self.login_html.replace(b"<!-- login-error -->", error)
+            self.respond(403, html, content_type="text/html; charset=utf-8")
+            return
+
+        self.sessions.remove(self.session_token())
+        self.redirect("/dashboard-vr.html", cookie=self.session_cookie(self.sessions.create()))
+
+    def session_cookie(self, token, clear=False):
+        attributes = f"{self.cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict"
+        return f"{attributes}; Max-Age=0" if clear else attributes
+
+    def serve_resource(self, send_body):
+        if not self.local_host():
+            self.respond(403, send_body=send_body)
+            return
+        path = urlsplit(self.path).path
+        authenticated = self.sessions.valid(self.session_token())
+        if path == "/dashboard.css":
+            self.respond(200, self.css, content_type="text/css; charset=utf-8", send_body=send_body)
+        elif path == "/accedi":
+            if authenticated:
+                self.redirect("/dashboard-vr.html")
+            else:
+                self.respond(200, self.login_html, content_type="text/html; charset=utf-8",
+                             send_body=send_body)
+        elif path in ("/", "/dashboard-vr.html"):
+            if authenticated:
+                self.respond(200, self.html, content_type="text/html; charset=utf-8", send_body=send_body)
+            else:
+                self.redirect("/accedi")
+        elif path == "/visori.json":
+            if authenticated:
+                body = json.dumps(self.monitor.snapshot).encode("utf-8")
+                self.respond(200, body, content_type="application/json; charset=utf-8", send_body=send_body)
+            else:
+                self.respond(401, b'{"errore":"accesso_richiesto"}',
+                             content_type="application/json; charset=utf-8", send_body=send_body)
+        else:
+            self.respond(404, send_body=send_body)
+
+    def redirect(self, location, cookie=None):
+        headers = {"Location": location}
+        if cookie:
+            headers["Set-Cookie"] = cookie
+        self.respond(303, headers=headers)
+
+    def respond(self, status, body=b"", *, content_type="text/plain; charset=utf-8",
+                headers=None, send_body=True):
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body)
+        if body and send_body:
+            self.wfile.write(body)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", action="store_true", help="Simula le letture senza visori e senza ADB.")
     parser.add_argument("--wifi-auto", action="store_true", help="Configura e ricollega i Quest Wi-Fi memorizzati.")
+    parser.add_argument("--cambia-password", action="store_true", help="Cambia la password salvata e chiude il programma.")
     parser.add_argument("--adb", default="adb", help="Percorso al programma adb o adb.exe, se fuori dal PATH.")
     parser.add_argument("--port", type=int, default=PORT, help="Porta HTTP locale (predefinita: 8000).")
     args = parser.parse_args()
     try:
+        password_record = load_password(ACCESS_FILE)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            if args.cambia_password:
+                if password_record is not None:
+                    current = getpass("Password attuale: ").encode("utf-8")
+                    if not password_record.matches(current):
+                        parser.exit(1, "Password attuale errata. L’archivio non è stato modificato.\n")
+                create_password(ACCESS_FILE)
+                return
+            if password_record is None:
+                password_record = create_password(ACCESS_FILE)
+
         html = (ROOT / "dashboard-vr.html").read_bytes()
+        login_html = (ROOT / "accedi.html").read_bytes()
+        css = (ROOT / "dashboard.css").read_bytes()
         monitor = Monitor(args.adb, args.demo, args.wifi_auto)
-        handler = partial(DashboardHandler, html=html, monitor=monitor)
+        handler = partial(DashboardHandler, html=html, css=css, login_html=login_html,
+                          monitor=monitor, password_record=password_record, sessions=Sessions())
         server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    except GetPassWarning:
+        parser.exit(1, "Apri un terminale interattivo per inserire la password.\n")
+    except (KeyboardInterrupt, EOFError):
+        parser.exit(1, "\nAvvio annullato.\n")
     except (OSError, ValueError) as error:
         parser.exit(1, f"Avvio non riuscito: {error}\n")
 
