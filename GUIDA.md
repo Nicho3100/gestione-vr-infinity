@@ -1,6 +1,32 @@
 # Dashboard Arena VR con rilevamento automatico
 
-Estrai nella stessa cartella `server-vr.py` e `dashboard-vr.html`. Serve Python 3.10 o successivo. Il server usa la libreria standard di Python e ascolta sul PC su cui lo avvii.
+Estrai tutti i file dello ZIP nella stessa cartella. Serve Python 3.10 o successivo. Il server usa la libreria standard di Python e ascolta sul PC su cui lo avvii.
+
+## Imposta la password al primo avvio
+
+1. Apri PowerShell nella cartella estratta e avvia `python server-vr.py --wifi-auto`.
+2. Al primo avvio, scegli una password e confermala. I caratteri che digiti restano nascosti.
+3. Apri [la dashboard](http://127.0.0.1:8000/dashboard-vr.html). Inserisci la password nella pagina di accesso.
+
+Il programma crea `accesso-dashboard.json` accanto a `server-vr.py`. È un piccolo archivio locale per l'accesso, quindi non serve installare un database. Il file contiene un valore casuale (il **sale**) e un'impronta della password (l'**hash**), calcolata con PBKDF2. Quando accedi, il server ripete il calcolo con la password appena digitata e controlla che l'impronta corrisponda. La password in chiaro resta fuori dal file.
+
+Ai successivi avvii il terminale legge l'archivio esistente e parte direttamente. Usi la stessa password nel browser. Quando finisci, premi **Esci** nella barra della dashboard. La sessione dura al massimo otto ore e termina anche quando spegni il server.
+
+### Cambia la password
+
+Ferma il server con **Ctrl+C**. Nella stessa cartella, esegui:
+
+```powershell
+python server-vr.py --cambia-password
+```
+
+Inserisci la password attuale e poi la nuova due volte. Il comando aggiorna il file e termina. Avvia di nuovo il server con il tuo comando abituale.
+
+Se sei il proprietario del PC, hai dimenticato la password e puoi amministrare i file del progetto, ferma il server e rinomina `accesso-dashboard.json` in `accesso-dashboard.backup.json`. All'avvio successivo il server ti guiderà nella creazione di un nuovo archivio. Il file `visori-wifi.json` riguarda gli indirizzi dei visori.
+
+### Conserva il file quando aggiorni la dashboard
+
+Copia `accesso-dashboard.json` nella nuova cartella se vuoi mantenere lo stesso accesso. Tienilo nella cartella privata del PC. Il server protegge sia la pagina sia `/visori.json` e ascolta su `127.0.0.1`. I Quest continuano a collegarsi al PC via ADB.
 
 ## Prova senza visori
 
