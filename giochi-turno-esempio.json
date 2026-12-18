@@ -1,0 +1,9 @@
+{
+  "giochi": {
+    "Gioco dell'arena": "com.esempio.gioco"
+  },
+  "visori": {
+    "VR-01": "SERIALE_ADB_VR_01",
+    "VR-02": "SERIALE_ADB_VR_02"
+  }
+}
