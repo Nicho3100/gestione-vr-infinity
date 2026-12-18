@@ -1,6 +1,0 @@
-{
-  "algoritmo": "pbkdf2-sha256",
-  "hash": "a030b29505f1ef4a7e9b58fdbf285ed9659c41d72837076e5600fc6483e00b6c",
-  "iterazioni": 600000,
-  "sale": "25d9c93b04333d37271d90b4bf1de6a3"
-}
